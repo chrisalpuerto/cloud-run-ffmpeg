@@ -11,6 +11,8 @@ env:
   SERVICE: cloud-video-encoder-hooptuber
   REPO: ffmpeg-encoder
   IMAGE: encoder-http
+  ANALYSIS_JOB_NAME: ${{ vars.ANALYSIS_JOB_NAME }}
+  ANALYSIS_JOB_REGION: ${{ vars.ANALYSIS_JOB_REGION }}
 
 jobs:
   ci-checks:
@@ -50,8 +52,11 @@ jobs:
 
       # Deploy update to existing Cloud Run service
       - run: |
+          : "${ANALYSIS_JOB_NAME:?Set the ANALYSIS_JOB_NAME GitHub Actions variable}"
+          ANALYSIS_JOB_REGION="${ANALYSIS_JOB_REGION:-$REGION}"
           gcloud run deploy $SERVICE \
             --image $REGION-docker.pkg.dev/$PROJECT_ID/$REPO/$IMAGE:$GITHUB_SHA \
             --region $REGION \
             --platform managed \
+            --update-env-vars GCP_PROJECT_ID=$PROJECT_ID,ANALYSIS_JOB_NAME=$ANALYSIS_JOB_NAME,ANALYSIS_JOB_REGION=$ANALYSIS_JOB_REGION \
             --quiet

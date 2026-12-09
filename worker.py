@@ -23,12 +23,16 @@ class NonRetryableError(Exception):
     """
     pass
 
+
+class EncodingCheckpointError(Exception):
+    """The encoded output could not be recorded for a safe handoff."""
+
 # import GCP libraries and initialize clients
 from google.cloud import firestore
 from gcs_utils import (download_from_gcs,
                         upload_to_gcs,
-                          GCSError,
-                            publish_other_worker_message)
+                        GCSError)
+from analysis_job import AnalysisJobDispatchError, start_analysis_job
 from ffmpeg_functions import encode, FFmpegError, VideoAlreadyOptimized
 from config import PROJECT_ID
 
@@ -50,7 +54,13 @@ def cleanup_temp_files(*file_paths):
                 logger.warning(f"Failed to clean up {file_path}: {e}")
 
 
-def update_job_status(job_id: str, status: str, error: Optional[str] = None, **kwargs):
+def update_job_status(
+    job_id: str,
+    status: str,
+    error: Optional[str] = None,
+    clear_error: bool = False,
+    **kwargs,
+):
     # Update job status in Firestore with error handling
     try:
         job_ref = db.collection("jobs").document(job_id)
@@ -59,6 +69,9 @@ def update_job_status(job_id: str, status: str, error: Optional[str] = None, **k
         if error:
             update_data["error"] = error
             update_data["failedAt"] = firestore.SERVER_TIMESTAMP
+        elif clear_error:
+            update_data["error"] = firestore.DELETE_FIELD
+            update_data["failedAt"] = firestore.DELETE_FIELD
 
         update_data.update(kwargs)
         job_ref.update(update_data)
@@ -66,31 +79,39 @@ def update_job_status(job_id: str, status: str, error: Optional[str] = None, **k
     except Exception as e:
         logger.error(f"Failed to update job {job_id} status: {e}")
 
-def update_video_gcs_uri(job_id: str, gcs_uri: str):
-    # Update job in Firestore for video GCS URI
-    try:
-        job_ref = db.collection("jobs").document(job_id)
-        update_data = {
-            "videoGcsUri": gcs_uri,
-        }
-        job_ref.update(update_data)
-        logger.info(f"Job {job_id} video GCS URI updated.")
-    except Exception as e:
-        logger.error(f"Failed to update job {job_id} video GCS URI: {e}")
-
 def update_job_encoded(job_id: str, output_uri: str, duration_sec: int):
-    # Update job in Firestore for output uri
+    # Persist the output before dispatch so a redelivery can resume here.
     try:
         job_ref = db.collection("jobs").document(job_id)
         update_data = {
             "encoded_uri": output_uri,
+            "videoGcsUri": output_uri,
+            "encodedAt": firestore.SERVER_TIMESTAMP,
             "encodedCompletedAt": firestore.SERVER_TIMESTAMP,
+            "encodingDurationSec": duration_sec,
+            "status": "analysis_pending",
         }
         job_ref.update(update_data)
-        logger.info(f"Job {job_id} marked as done.")
+        logger.info(f"Job {job_id} encoded output recorded.")
     except Exception as e:
-        logger.error(f"Failed to mark job {job_id} as done: {e}")
-# hi
+        raise EncodingCheckpointError(
+            f"Failed to record encoded output for {job_id}: {e}"
+        ) from e
+
+
+def dispatch_analysis_job(job_id: str, encoded_uri: str):
+    try:
+        start_analysis_job(job_id, encoded_uri)
+    except AnalysisJobDispatchError as exc:
+        update_job_status(job_id, "analysis_dispatch_failed", error=str(exc))
+        raise
+    update_job_status(
+        job_id,
+        "processing",
+        clear_error=True,
+        analysisJobRequestedAt=firestore.SERVER_TIMESTAMP,
+    )
+    logger.info(f"[{job_id}] Analysis Job execution requested")
 
 def check_job_idempotency(job_id: str) -> tuple[bool, str]:
     """
@@ -221,30 +242,19 @@ def process_encoding_job(data: dict):
         except GCSError as e:
             raise NonRetryableError(f"GCS upload failed: {str(e)}")
 
-        # Success - update job status and queue for further processing
+        # Record the encoded output before requesting the downstream Job.
         duration = time.time() - start_time
-        update_job_status(
-            job_id,
-            "processing",
-            encodedAt=firestore.SERVER_TIMESTAMP,
-            encodingDurationSec=int(duration)
-        )
         update_job_encoded(job_id, output_uri, int(duration))
         logger.info(f"[{job_id}] Encoding completed successfully in {duration:.2f}s")
         logger.info(f"{curr_username}: encoding successful for this user.")
-        try:
-            update_video_gcs_uri(job_id, output_uri)
-        except Exception as e:
-            logger.error(f"[{job_id}] Failed to update video GCS URI: {e}", exc_info=True)
-        try:
-            publish_other_worker_message(job_id, output_uri)
-        except Exception as e:
-            logger.error(f"[{job_id}] Failed to publish to next worker: {e}", exc_info=True)
-            logger.error(f"{curr_username}: failed to publish to next worker.")
-            raise NonRetryableError(f"Failed to publish to next worker: {str(e)}")
+        dispatch_analysis_job(job_id, output_uri)
 
 
-    except NonRetryableError:
+    except EncodingCheckpointError as exc:
+        update_job_status(job_id, "encoding_checkpoint_failed", error=str(exc))
+        raise
+
+    except (NonRetryableError, AnalysisJobDispatchError):
         raise
 
     except Exception as e:
@@ -280,10 +290,8 @@ def job_ref_dict(job_id: str):
 @app.route('/encode', methods=['POST'])
 def handle_pubsub_push():
     """
-    ACK/NACK BEHAVIOR:
-    - HTTP 200: Message is ACKed (success or failure — no retries)
-    - HTTP 400: Message is ACKed (invalid message)
-    This endpoint never returns 500. All errors ACK to prevent retries.
+    HTTP 200 acknowledges a message. HTTP 503 retries a failed downstream
+    Job launch without re-encoding an already uploaded video.
     """
     job_id = None
 
@@ -330,16 +338,26 @@ def handle_pubsub_push():
             return jsonify({'status': 'error', 'message': 'Missing jobId'}), 400
 
         job = job_ref_dict(job_id)
+        if job is None:
+            raise NonRetryableError(f"Job {job_id} not found in Firestore")
 
         if job.get("encoded_uri"):
-            logger.warning(
-                f"[{job_id}] Error occurred after encoding; preserving encoded state"
-            )
-            return jsonify({"status": "encoded_with_warning"}), 200
+            if job.get("analysisJobRequestedAt") or job.get("status") in {
+                "processing", "done", "cancelled"
+            }:
+                return jsonify({"status": "already_dispatched", "jobId": job_id}), 200
+            dispatch_analysis_job(job_id, job["encoded_uri"])
+            return jsonify({"status": "processing", "jobId": job_id}), 200
         # Check if job has already been handled using idempotency check
         should_skip, current_status = check_job_idempotency(job_id)
 
         if should_skip:
+            if current_status == "encoding":
+                # Another request may still be encoding; redeliver until it
+                # records an output or a terminal failure.
+                return jsonify({
+                    'status': 'encoding_in_progress', 'jobId': job_id
+                }), 503
             logger.info(f"Job {job_id} already handled (status: {current_status}). ACKing message.")
             return jsonify({
                 'status': 'already_handled',
@@ -361,6 +379,14 @@ def handle_pubsub_push():
 
         # Success - return 200 to ACK message
         return jsonify({'status': 'processing', 'jobId': job_id}), 200
+
+    except (AnalysisJobDispatchError, EncodingCheckpointError) as e:
+        logger.error(f"[{job_id}] Retryable handoff error: {e}", exc_info=True)
+        return jsonify({
+            'status': 'handoff_retry',
+            'jobId': job_id,
+            'message': str(e),
+        }), 503
 
     except NonRetryableError as e:
         error_msg = str(e)
