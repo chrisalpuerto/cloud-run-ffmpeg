@@ -5,3 +5,5 @@ venv_encoding
 secrets
 notes
 notes.md
+__pycache__/
+.pytest_cache/

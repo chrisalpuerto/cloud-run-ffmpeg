@@ -1,0 +1,11 @@
+.git
+.github
+.env
+.env*
+secrets
+venv_encoding
+__pycache__
+.pytest_cache
+tests
+*.pyc
+.DS_Store

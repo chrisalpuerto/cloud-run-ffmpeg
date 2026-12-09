@@ -1,180 +1,70 @@
-# Cloud Video Encoding Service
+# Cloud video encoder
 
-A containerized, event-driven video encoding microservice built with Python and FFmpeg, deployed on Google Cloud Run with automated CI/CD.
-
-## Overview
-
-This service is a serverless video processing worker that automatically transcodes uploaded videos to web-optimized formats. It leverages Google Cloud's managed infrastructure to provide scalable, cost-effective video encoding without server management.
-
-**Key Features:**
-- Event-driven architecture using Google Cloud Pub/Sub
-- HEVC/MOV to H.264 MP4 transcoding with 720p downscaling
-- Containerized with Docker for consistent deployments
-- Automated CI/CD pipeline with GitHub Actions
-- Real-time job status tracking via Firestore
-- Serverless scaling with Cloud Run
-
----
-
-## Architecture
+This Cloud Run **service** receives encoding requests through a Pub/Sub push
+subscription at `POST /encode`. It downloads the source video from GCS, converts
+it to H.264 MP4 with FFmpeg, uploads the result to GCS, and starts one execution
+of an existing Cloud Run **Job v2** for downstream analysis. The video stays in
+GCS; the Job receives its URI and the application job ID as environment
+overrides.
 
 ```
-User Upload → FastAPI Backend → GCS (RAW) → Pub/Sub → Encoding Worker → GCS (PROCESSED) → Analysis Worker
-                                                            ↓
-                                                        Firestore
-                                                      (Job Status)
+Upload → GCS → Pub/Sub → encoder service → encoded MP4 in GCS
+                                               ↓
+                                       analysis Cloud Run Job
 ```
 
-**Flow:**
-1. User uploads video through FastAPI backend
-2. Raw video stored in Google Cloud Storage (GCS)
-3. Pub/Sub message triggers encoding worker
-4. Worker downloads, processes, and uploads encoded video
-5. Job status updates written to Firestore
-6. Processed video triggers downstream analysis
+## Required configuration
 
----
+Set these on the **encoder Cloud Run service**:
 
-## Technical Stack
+| Variable | Purpose |
+| --- | --- |
+| `ANALYSIS_JOB_NAME` | Name of the already deployed analysis Cloud Run Job. Required. |
+| `ANALYSIS_JOB_REGION` | Region containing that Job. Required at runtime; the deploy workflow defaults it to `us-central1`. |
+| `GCP_PROJECT_ID` | Project containing the Job and Firestore data. The code currently defaults to `hooptuber-dev-1234`; set it explicitly in deployments. |
+| `GCS_RAW_BUCKET` | Bucket used for encoded output under `converted_uploads/`. The code has a development default. |
 
-**Core Technologies:**
-- **Python 3.11** - Application runtime
-- **FFmpeg** - Video encoding engine
-- **Docker** - Containerization
-- **Google Cloud Run** - Serverless container platform
-- **Google Cloud Pub/Sub** - Event messaging
-- **Google Cloud Storage** - Object storage
-- **Firestore** - NoSQL database for job tracking
+`FFMPEG_PRESET`, `FFMPEG_CRF`, and `TARGET_HEIGHT` are optional encoding settings
+defined in `config.py`.
 
-## Docker Implementation
+The GitHub Actions deployment uses repository variables `ANALYSIS_JOB_NAME`
+(required) and `ANALYSIS_JOB_REGION` (optional, defaults to the service region).
+It sets the corresponding service environment variables along with
+`GCP_PROJECT_ID`. The `PROJECT_ID` in the workflow is a runner variable; it is
+passed into the deployed service explicitly.
 
-The service is containerized using a multi-stage Dockerfile optimized for Cloud Run deployment.
+Grant the **encoder service account**
+`roles/run.jobsExecutorWithOverrides` on the analysis Job. This role permits
+starting executions with per-video `JOB_ID` and `ENCODED_URI` overrides. The
+analysis Job's service account needs GCS read access to the encoded output and
+whatever permissions its processing and Firestore updates require. The Job's
+container must read `JOB_ID` and `ENCODED_URI` and exit when processing is done.
 
-**Dockerfile Highlights:**
-```dockerfile
-FROM python:3.11-slim
+The input Pub/Sub push subscription and its permission to invoke the encoder
+service remain necessary. The downstream analysis Pub/Sub topic/subscription
+are no longer used by this encoder.
 
-# Install FFmpeg for video processing
-RUN apt-get update && apt-get install -y ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
+## Handoff and retries
 
-WORKDIR /app
+The encoder stores `encoded_uri` and `videoGcsUri` in Firestore before calling
+the Cloud Run Jobs v2 API. If that call fails, `/encode` returns HTTP 503 so
+Pub/Sub redelivers the message. On redelivery, the stored `encoded_uri` lets the
+encoder retry only the analysis Job launch. Once the API accepts the request,
+the service records `processing` and returns HTTP 200. The API call starts
+the Job; it does not wait for analysis to finish. The analysis Job should update
+the final processing status and be idempotent for a given `JOB_ID`, since
+redelivery or an uncertain API response can start duplicate executions.
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+Conversion failures are still recorded as `error` and acknowledged. Checkpoint
+failures return HTTP 503 for retry. Configure the Pub/Sub subscription's retry
+policy and dead-letter handling to match the desired recovery window.
 
-COPY . .
+## Build and test
 
-CMD ["python", "worker.py"]
-```
-
-**Key Design Decisions:**
-- **Slim base image** - Minimal Python 3.11 image reduces container size
-- **Layer caching** - Dependencies installed before code copy for faster rebuilds
-- **No cache pip install** - Reduces image size by removing pip cache
-- **Cleanup apt lists** - Removes package manager metadata to minimize footprint
-
-**Local Testing:**
 ```bash
-# Build the Docker image
 docker build -t video-encoder .
-
-# Run locally (requires GCP credentials)
-docker run -e GOOGLE_APPLICATION_CREDENTIALS=/path/to/creds.json video-encoder
+python -m pytest -q
 ```
 
----
-
-## CI/CD Pipeline
-
-Automated deployment pipeline using GitHub Actions for continuous delivery to Cloud Run.
-
-**Pipeline: [.github/workflows/cloudrun-deploy.yml](.github/workflows/cloudrun-deploy.yml)**
-
-**Workflow Triggers:**
-- Automatic deployment on push to `main` branch
-- Manual dispatch capability
-
-**Pipeline Stages:**
-
-1. **Checkout Code**
-   ```yaml
-   - uses: actions/checkout@v4
-   ```
-
-2. **Authenticate with GCP**
-   ```yaml
-   - uses: google-github-actions/auth@v2
-     with:
-       credentials_json: ${{ secrets.GCP_SA_KEY }}
-   ```
-   - Uses GitHub Secrets for secure credential management
-   - Service account with minimal required permissions
-
-3. **Configure Docker for Artifact Registry**
-   ```yaml
-   - run: gcloud auth configure-docker $REGION-docker.pkg.dev
-   ```
-   - Enables pushing images to Google Artifact Registry
-
-4. **Build & Push Docker Image**
-   ```yaml
-   docker build -t $REGION-docker.pkg.dev/$PROJECT_ID/$REPO/$IMAGE:$GITHUB_SHA .
-   docker push $REGION-docker.pkg.dev/$PROJECT_ID/$REPO/$IMAGE:$GITHUB_SHA
-   ```
-   - Tags images with Git commit SHA for version tracking
-   - Immutable image tags enable rollback capability
-
-5. **Deploy to Cloud Run**
-   ```yaml
-   gcloud run deploy $SERVICE \
-     --image $REGION-docker.pkg.dev/$PROJECT_ID/$REPO/$IMAGE:$GITHUB_SHA \
-     --region $REGION \
-     --platform managed \
-     --quiet
-   ```
-   - Zero-downtime deployment
-   - Automatic traffic migration to new revision
-
-**Configuration:**
-- Environment variables defined in workflow file
-- Secrets managed via GitHub repository settings
-- Region: `us-central1`
-- Platform: `managed` (fully serverless)
-
-**Deployment Security:**
-- Service account follows principle of least privilege
-- Credentials never exposed in logs
-- Automated secret rotation recommended
-
----
-
-## Key Learnings & Achievements
-
-**DevOps:**
-- Implemented end-to-end CI/CD reducing deployment time from manual 15+ minutes to automated 3-5 minutes
-- Containerized legacy application enabling portability and consistent environments
-- Configured automated deployment with zero-downtime using Cloud Run revisions
-
-**Cloud Architecture:**
-- Designed event-driven microservice architecture for scalable video processing
-- Leveraged serverless computing to minimize costs (pay only during encoding)
-- Implemented Pub/Sub push model for real-time job processing
-
-**Performance:**
-- Optimized Docker image size through multi-stage builds and layer caching
-- Configured FFmpeg parameters for optimal quality-to-size ratio
-- Achieved consistent 720p encoding at ~30fps
-
----
-
-## Future Enhancements
-
-- Add support for multiple output resolutions (480p, 1080p)
-- Implement retry logic with exponential backoff
-- Add CloudWatch/Monitoring dashboards for job metrics
-- Support additional video codecs (AV1, VP9)
-- Implement automated testing in CI/CD pipeline
-- Add video thumbnail generation
-- Implement parallel chunk processing for faster encoding
----
+The Docker build context excludes local `.env`, `secrets`, virtual environments,
+Git metadata, and tests through `.dockerignore`.
